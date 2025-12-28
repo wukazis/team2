@@ -60,7 +60,7 @@ LINUXDO_USERINFO_URL = 'https://connect.linux.do/api/user'
 # RDS 抽奖域名 OAuth 配置
 RDS_CLIENT_ID = os.environ.get('RDS_CLIENT_ID', '')
 RDS_CLIENT_SECRET = os.environ.get('RDS_CLIENT_SECRET', '')
-RDS_REDIRECT_URI = os.environ.get('RDS_REDIRECT_URI', 'https://rds.6666727.xyz/api/oauth/callback')
+RDS_REDIRECT_URI = os.environ.get('RDS_REDIRECT_URI', 'https://rds.rewindcloudf.com/api/oauth/callback')
 
 # Cloudflare Turnstile 配置
 CF_TURNSTILE_SITE_KEY = os.environ.get('CF_TURNSTILE_SITE_KEY', '')
@@ -557,6 +557,7 @@ def init_db():
                 trust_level INTEGER DEFAULT 0,
                 has_used INTEGER DEFAULT 0,
                 waiting_verified INTEGER DEFAULT 0,
+                points INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT NOW(),
                 updated_at TIMESTAMP DEFAULT NOW()
             )
@@ -572,6 +573,8 @@ def init_db():
                 notified_at TIMESTAMP
             )
         ''')
+
+        cursor.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS points INTEGER DEFAULT 0')
         
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS system_settings (
@@ -713,6 +716,7 @@ def init_db():
                 name TEXT,
                 avatar_template TEXT,
                 trust_level INTEGER DEFAULT 0,
+                points INTEGER DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -723,6 +727,7 @@ def init_db():
             'ALTER TABLE team_accounts ADD COLUMN pending_invites INTEGER DEFAULT 0',
             'ALTER TABLE users ADD COLUMN has_used INTEGER DEFAULT 0',
             'ALTER TABLE users ADD COLUMN waiting_verified INTEGER DEFAULT 0',
+            'ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0',
             'ALTER TABLE invite_codes ADD COLUMN auto_generated INTEGER DEFAULT 0',
         ]:
             try:
@@ -922,7 +927,7 @@ def lottery_page():
     """抽奖页面 - 只允许 rds 域名访问"""
     host = request.host.split(':')[0]
     if not host.startswith('rds.'):
-        return redirect('https://rds.6666727.xyz/')
+        return redirect('https://rds.rewindcloudf.com/')
     return send_from_directory('static', 'lottery.html')
 
 # ========== OAuth API ==========
@@ -1003,7 +1008,7 @@ def oauth_callback():
     client_id = RDS_CLIENT_ID if is_rds else LINUXDO_CLIENT_ID
     client_secret = RDS_CLIENT_SECRET if is_rds else LINUXDO_CLIENT_SECRET
     redirect_uri = RDS_REDIRECT_URI if is_rds else LINUXDO_REDIRECT_URI
-    return_base = 'https://rds.6666727.xyz' if is_rds else APP_BASE_URL
+    return_base = 'https://rds.rewindcloudf.com' if is_rds else APP_BASE_URL
     
     # 交换 token
     try:
@@ -1094,7 +1099,8 @@ def user_state():
             'name': user['name'],
             'avatar_template': user['avatar_template'],
             'trust_level': user['trust_level'],
-            'hasUsed': bool(user['has_used'])
+            'hasUsed': bool(user['has_used']),
+            'points': user.get('points', 0)
         }
     })
 
@@ -1782,6 +1788,7 @@ def lottery_notify():
         conn.execute('''
             UPDATE lottery_orders SET status = 'paid', paid_at = NOW() WHERE order_id = %s
         ''', (out_trade_no,))
+        conn.execute('UPDATE users SET points = COALESCE(points, 0) + %s WHERE id = %s', (2, user_id))
     else:
         existing = conn.execute('''
             SELECT * FROM lottery_chances WHERE user_id = ? AND date = date('now')
@@ -1797,6 +1804,7 @@ def lottery_notify():
         conn.execute('''
             UPDATE lottery_orders SET status = 'paid', paid_at = datetime('now') WHERE order_id = ?
         ''', (out_trade_no,))
+        conn.execute('UPDATE users SET points = COALESCE(points, 0) + ? WHERE id = ?', (2, user_id))
     
     conn.commit()
     conn.close()
@@ -1883,14 +1891,14 @@ def lottery_stats():
     # 累计抽奖次数
     total_draws = conn.execute('SELECT COUNT(*) FROM lottery_records WHERE user_id = ? AND won >= 0', (user_id,)).fetchone()[0]
     
-    # 中奖次数
+    # 中奖次数（包含积分奖）
     total_wins = conn.execute('SELECT COUNT(*) FROM lottery_records WHERE user_id = ? AND won = 1', (user_id,)).fetchone()[0]
     
     # 获取中奖的邀请码
     won_invite_code = None
     if total_wins > 0 and not is_admin:
         won_record = conn.execute('''
-            SELECT invite_code FROM lottery_records WHERE user_id = ? AND won = 1 ORDER BY created_at DESC LIMIT 1
+            SELECT invite_code FROM lottery_records WHERE user_id = ? AND prize_type = 'team_invite' ORDER BY created_at DESC LIMIT 1
         ''', (user_id,)).fetchone()
         if won_record:
             won_invite_code = won_record['invite_code']
@@ -1904,12 +1912,16 @@ def lottery_stats():
     conn.close()
     
     # 中过 Team 邀请码后仍可继续抽奖，但 canDraw=false 用于前端显示不同 UI
-    has_won_team = total_wins > 0
+    has_won_team = conn.execute(
+        "SELECT COUNT(*) FROM lottery_records WHERE user_id = ? AND prize_type = 'team_invite'",
+        (user_id,)
+    ).fetchone()[0] > 0
     can_draw = is_admin or not has_won_team
     
     # 获取奖池数量
     team_pool = get_lottery_team_pool()
     
+    user_points = conn.execute('SELECT points FROM users WHERE id = ?', (user_id,)).fetchone()
     result = {
         'todayRemaining': today_remaining,  # 始终显示剩余次数
         'totalDraws': total_draws,
@@ -1921,7 +1933,8 @@ def lottery_stats():
         'pendingOrder': None,
         'wonInviteCode': won_invite_code,
         'hasWonTeam': has_won_team,
-        'teamPool': team_pool  # 奖池 Team 邀请码数量
+        'teamPool': team_pool,  # 奖池 Team 邀请码数量
+        'points': user_points['points'] if user_points else 0
     }
     
     if pending_order:
@@ -2007,7 +2020,7 @@ def lottery_draw():
     has_won_team = False
     if not is_admin:
         has_won_team = conn.execute('''
-            SELECT COUNT(*) FROM lottery_records WHERE user_id = ? AND won = 1
+            SELECT COUNT(*) FROM lottery_records WHERE user_id = ? AND prize_type = 'team_invite'
         ''', (user_id,)).fetchone()[0] > 0
     
     # 获取重置时间点
@@ -2082,11 +2095,6 @@ def lottery_draw():
     # 检查奖池数量
     pool_count = get_lottery_team_pool()
     
-    # 如果奖池为空，返回错误
-    if pool_count <= 0:
-        conn.close()
-        return jsonify({'error': '奖池已空，暂停抽奖'}), 400
-    
     # 如果已中过 Team 邀请码，返回错误
     if has_won_team:
         conn.close()
@@ -2098,41 +2106,62 @@ def lottery_draw():
         conn.close()
         return jsonify({'error': '您在冷却队列中，无法抽奖'}), 400
     
-    prize_type = 'team_invite'
-    prize_name = 'Team 邀请码'
+    prize_type = 'none'
+    prize_name = '谢谢参与'
     prize_code = None
-    
-    # Team 邀请码 - 减少奖池数量
-    if not decrease_lottery_team_pool():
-        conn.close()
-        return jsonify({'error': '奖池已空，暂停抽奖'}), 400
-    
-    # 正常发放 Team 邀请码
-    available_account = conn.execute('''
-        SELECT * FROM team_accounts 
-        WHERE enabled = 1 AND seats_in_use < max_seats
-        ORDER BY (max_seats - seats_in_use) DESC
-        LIMIT 1
-    ''').fetchone()
-    team_account_id = available_account['id'] if available_account else None
-    prize_code = generate_code()
-    
-    if USE_POSTGRES:
-        conn.execute('''
-            INSERT INTO invite_codes (code, team_account_id, user_id, auto_generated)
-            VALUES (%s, %s, %s, 1)
-        ''', (prize_code, team_account_id, user_id))
+    points_award = 0
+
+    roll = random.random() * 100
+    if roll < 1:
+        prize_type = 'team_invite'
+        prize_name = 'Team 邀请码'
+        points_award = 0
+        won_value = 1
+    elif roll < 5:
+        prize_type = 'points'
+        prize_name = '5积分'
+        points_award = 5
+        won_value = 1
+    elif roll < 30:
+        prize_type = 'points'
+        prize_name = '1积分'
+        points_award = 1
+        won_value = 1
     else:
-        conn.execute('''
-            INSERT INTO invite_codes (code, team_account_id, user_id, auto_generated)
-            VALUES (?, ?, ?, 1)
-        ''', (prize_code, team_account_id, user_id))
-    
-    # 标记本周期已有人中 Team 邀请码
-    lottery_cycle_state['team_invite_won'] = True
-    
-    # 记录抽奖（won=1 表示 Team 邀请码）
-    won_value = 1
+        prize_type = 'none'
+        prize_name = '谢谢参与'
+        points_award = 0
+        won_value = 0
+
+    if prize_type == 'team_invite':
+        if pool_count <= 0:
+            conn.close()
+            return jsonify({'error': '奖池已空，暂停抽奖'}), 400
+        if not decrease_lottery_team_pool():
+            conn.close()
+            return jsonify({'error': '奖池已空，暂停抽奖'}), 400
+
+        available_account = conn.execute('''
+            SELECT * FROM team_accounts 
+            WHERE enabled = 1 AND seats_in_use < max_seats
+            ORDER BY (max_seats - seats_in_use) DESC
+            LIMIT 1
+        ''').fetchone()
+        team_account_id = available_account['id'] if available_account else None
+        prize_code = generate_code()
+
+        if USE_POSTGRES:
+            conn.execute('''
+                INSERT INTO invite_codes (code, team_account_id, user_id, auto_generated)
+                VALUES (%s, %s, %s, 0)
+            ''', (prize_code, team_account_id, user_id))
+        else:
+            conn.execute('''
+                INSERT INTO invite_codes (code, team_account_id, user_id, auto_generated)
+                VALUES (?, ?, ?, 0)
+            ''', (prize_code, team_account_id, user_id))
+
+        lottery_cycle_state['team_invite_won'] = True
     
     if USE_POSTGRES:
         conn.execute('''
@@ -2144,6 +2173,12 @@ def lottery_draw():
             INSERT INTO lottery_records (order_id, user_id, won, invite_code, prize_type, prize_name, created_at)
             VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
         ''', (order_id, user_id, won_value, prize_code, prize_type, prize_name))
+
+    if points_award > 0:
+        if USE_POSTGRES:
+            conn.execute('UPDATE users SET points = COALESCE(points, 0) + %s WHERE id = %s', (points_award, user_id))
+        else:
+            conn.execute('UPDATE users SET points = COALESCE(points, 0) + ? WHERE id = ?', (points_award, user_id))
     
     conn.commit()
     conn.close()
@@ -2151,7 +2186,7 @@ def lottery_draw():
     print(f"[Lottery] 用户 {user_id} 抽奖，奖品: {prize_name}")
     return jsonify({
         'orderId': order_id,
-        'won': prize_type == 'team_invite',  # 兼容前端：Team 邀请码算"中奖"
+        'won': won_value == 1,
         'prizeType': prize_type,
         'prizeName': prize_name,
         'prizeCode': prize_code
@@ -2248,8 +2283,8 @@ def lottery_buy():
         'out_trade_no': order_id,
         'name': f'抽奖次数x{quantity}',
         'money': money_str,
-        'notify_url': 'https://rds.6666727.xyz/lot_notify',
-        'return_url': f"https://rds.6666727.xyz/lottery.html?buy_order={order_id}"
+        'notify_url': 'https://rds.rewindcloudf.com/lot_notify',
+        'return_url': f"https://rds.rewindcloudf.com/lottery.html?buy_order={order_id}"
     }
     pay_params['sign'] = generate_lottery_sign(pay_params)
     pay_params['sign_type'] = 'MD5'
@@ -3541,6 +3576,27 @@ def admin_lottery_records():
         })
     
     return jsonify({'records': result})
+
+@app.route('/api/admin/lottery/records/<order_id>', methods=['DELETE'])
+@admin_required
+def admin_delete_lottery_record(order_id):
+    """删除单条抽奖记录"""
+    conn = get_db()
+    record = conn.execute('SELECT * FROM lottery_records WHERE order_id = ?', (order_id,)).fetchone()
+    if not record:
+        conn.close()
+        return jsonify({'error': '记录不存在'}), 404
+
+    invite_code = record.get('invite_code')
+    if invite_code:
+        code_row = conn.execute('SELECT used FROM invite_codes WHERE code = ?', (invite_code,)).fetchone()
+        if code_row and code_row['used'] == 0:
+            conn.execute('DELETE FROM invite_codes WHERE code = ?', (invite_code,))
+
+    conn.execute('DELETE FROM lottery_records WHERE order_id = ?', (order_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({'status': 'deleted'})
 
 @app.route('/api/admin/lottery/orders')
 @admin_required
